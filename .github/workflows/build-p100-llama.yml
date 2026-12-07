@@ -79,6 +79,8 @@ jobs:
             -DGGML_CUDA=ON `
             -DCMAKE_CUDA_ARCHITECTURES=60 `
             -DGGML_CUDA_NCCL=OFF `
+            -DLLAMA_USE_PREBUILT_UI=OFF `
+            -DLLAMA_BUILD_UI=OFF `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler"
 
