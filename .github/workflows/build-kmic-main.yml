@@ -59,15 +59,17 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       # ------------------------------------------------------------------
-      # 3b. 修补 MSVC 不兼容：ggml.c 的 st_mtim.tv_nsec（POSIX 纳秒时间戳）
-      #     Kmic 主线新增的 ggml_knob_i32() 用了 st.st_mtim.tv_nsec，
-      #     MSVC 的 struct stat 只有秒级 st_mtime，没有 timespec 成员 st_mtim。
-      #     Windows 下退化为秒级精度（纳秒记 0）——仅影响 knob 文件的 mtime 检测
-      #     粒度，不碰任何 CUDA 内核与推理数值；Linux 路径完全不变。
+      # 3b. 修补主线新增代码的 MSVC 不兼容点（不改 CUDA 内核数值）
+      #   (a) ggml.c: ggml_knob_i32() 用了 st.st_mtim.tv_nsec（POSIX 纳秒时间戳）；
+      #       MSVC 的 struct stat 只有秒级 st_mtime。Windows 退化为秒级精度即可。
+      #   (b) 三个 CUDA 文件无条件 #include <unistd.h>（Microsoft 编译器无此头文件）；
+      #       它们只用 getpid()，Windows 下 <process.h> 提供同名函数。
+      #   以上仅影响 knob 文件的 mtime 检测粒度与头文件路径，Linux 路径完全不变。
       # ------------------------------------------------------------------
-      - name: 修补 ggml.c 的 st_mtim (MSVC 无此字段)
+      - name: 修补主线新增代码的 MSVC 不兼容 (st_mtim / unistd.h)
         shell: pwsh
         run: |
+          # (a) ggml.c 的 st_mtim
           $f = "llama-src\ggml\src\ggml.c"
           $src = Get-Content $f -Raw
           $old = 'const int64_t mt = stat(path, &st) == 0 ? (int64_t) st.st_mtime*1000000000LL + (int64_t) st.st_mtim.tv_nsec : -2;'
@@ -81,11 +83,51 @@ jobs:
           if ($src.Contains($old)) {
             $src = $src.Replace($old, $new)
             Set-Content $f -Value $src -NoNewline
-            Write-Host "已修补 st_mtim -> 条件编译"
+            Write-Host "已修补 ggml.c st_mtim -> 条件编译"
           } elseif ($src.Contains('st_mtim.tv_nsec')) {
             throw "st_mtim 仍存在但精确匹配失败，请检查源码"
           } else {
-            Write-Host "未发现 st_mtim，可能已在新版本中修复，跳过"
+            Write-Host "ggml.c 未发现 st_mtim，跳过"
+          }
+
+          # (b) CUDA 文件的 unistd.h（MSVC 无此头文件），按各文件实际依赖分别处理：
+          #   ar-rank.cu   : 用 getpid()      -> Windows <process.h>
+          #   fusion.cu    : 用 access(F_OK)  -> Windows <io.h> + _access/F_OK
+          #   ggml-cuda.cu : 未用任何 unistd 函数（历史遗留 include）-> Windows 下删掉
+          $compat = @'
+          #ifdef _MSC_VER
+          #include <process.h>
+          #include <io.h>
+          #ifndef F_OK
+          #define F_OK 0
+          #endif
+          #define access _access
+          #else
+          #include <unistd.h>
+          #endif
+          '@
+          $uold = '#include <unistd.h>'
+
+          $p = "llama-src\ggml\src\ggml-cuda\ar-rank.cu"
+          if (Test-Path $p) {
+            $t = Get-Content $p -Raw
+            if ($t.Contains($uold)) { $t = $t.Replace($uold, $compat); Set-Content $p -Value $t -NoNewline; Write-Host "已修补 ar-rank.cu unistd" }
+          }
+
+          $p = "llama-src\ggml\src\ggml-cuda\fusion.cu"
+          if (Test-Path $p) {
+            $t = Get-Content $p -Raw
+            if ($t.Contains($uold)) { $t = $t.Replace($uold, $compat); Set-Content $p -Value $t -NoNewline; Write-Host "已修补 fusion.cu unistd" }
+          }
+
+          $p = "llama-src\ggml\src\ggml-cuda\ggml-cuda.cu"
+          if (Test-Path $p) {
+            $t = Get-Content $p -Raw
+            if ($t.Contains($uold)) {
+              $t = $t.Replace($uold, '#ifdef _MSC_VER' + [Environment]::NewLine + '#else' + [Environment]::NewLine + '#include <unistd.h>' + [Environment]::NewLine + '#endif')
+              Set-Content $p -Value $t -NoNewline
+              Write-Host "已修补 ggml-cuda.cu unistd (Windows 删除)"
+            }
           }
 
       # ------------------------------------------------------------------
