@@ -59,6 +59,36 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       # ------------------------------------------------------------------
+      # 3b. 修补 MSVC 不兼容：ggml.c 的 st_mtim.tv_nsec（POSIX 纳秒时间戳）
+      #     Kmic 主线新增的 ggml_knob_i32() 用了 st.st_mtim.tv_nsec，
+      #     MSVC 的 struct stat 只有秒级 st_mtime，没有 timespec 成员 st_mtim。
+      #     Windows 下退化为秒级精度（纳秒记 0）——仅影响 knob 文件的 mtime 检测
+      #     粒度，不碰任何 CUDA 内核与推理数值；Linux 路径完全不变。
+      # ------------------------------------------------------------------
+      - name: 修补 ggml.c 的 st_mtim (MSVC 无此字段)
+        shell: pwsh
+        run: |
+          $f = "llama-src\ggml\src\ggml.c"
+          $src = Get-Content $f -Raw
+          $old = 'const int64_t mt = stat(path, &st) == 0 ? (int64_t) st.st_mtime*1000000000LL + (int64_t) st.st_mtim.tv_nsec : -2;'
+          $new = @'
+          #ifdef _MSC_VER
+              const int64_t mt = stat(path, &st) == 0 ? (int64_t) st.st_mtime*1000000000LL : -2;
+          #else
+              const int64_t mt = stat(path, &st) == 0 ? (int64_t) st.st_mtime*1000000000LL + (int64_t) st.st_mtim.tv_nsec : -2;
+          #endif
+          '@
+          if ($src.Contains($old)) {
+            $src = $src.Replace($old, $new)
+            Set-Content $f -Value $src -NoNewline
+            Write-Host "已修补 st_mtim -> 条件编译"
+          } elseif ($src.Contains('st_mtim.tv_nsec')) {
+            throw "st_mtim 仍存在但精确匹配失败，请检查源码"
+          } else {
+            Write-Host "未发现 st_mtim，可能已在新版本中修复，跳过"
+          }
+
+      # ------------------------------------------------------------------
       # 4. 编译
       #    -DCMAKE_CUDA_ARCHITECTURES=60：只编 sm_60（Pascal 优化门控在 600）
       #    -DGGML_CUDA_NCCL=OFF：PCIe Pascal 上内部 AllReduce 更快
