@@ -130,6 +130,31 @@ jobs:
             }
           }
 
+          # (b2) src/llama-moe-lru.cpp: fork 的 MoE 自旋锁用了 GCC 内建 __builtin_ia32_pause()
+          #      #if 里含 _M_X64，MSVC 会进入但 MSVC 用 _mm_pause()（intrin.h）
+          $p = "llama-src\src\llama-moe-lru.cpp"
+          if (Test-Path $p) {
+            $t = Get-Content $p -Raw
+            $pold = '#if defined(__x86_64__) || defined(_M_X64)' + [Environment]::NewLine + '    __builtin_ia32_pause();' + [Environment]::NewLine + '#endif'
+            $pnew = @'
+          #if defined(_MSC_VER)
+              _mm_pause();
+          #elif defined(__x86_64__) || defined(__i386__)
+              __builtin_ia32_pause();
+          #endif
+          '@
+            if ($t.Contains($pold)) {
+              $t = $t.Replace($pold, $pnew)
+              if (-not $t.Contains('#include <intrin.h>')) {
+                $t = $t.Replace('#include <chrono>', '#include <intrin.h>' + [Environment]::NewLine + '#include <chrono>')
+              }
+              Set-Content $p -Value $t -NoNewline
+              Write-Host "已修补 llama-moe-lru.cpp __builtin_ia32_pause"
+            } else {
+              Write-Warning "llama-moe-lru.cpp pause 精确匹配失败"
+            }
+          }
+
           # (c) src/llama-context.cpp: fork 新增的 setenv()（MSVC 无此函数）
           #     语义 setenv(name,value,overwrite=0) = 仅当变量不存在时设置；
           #     Windows 用 std::getenv 判存在 + _putenv_s 设置来保持相同语义。
