@@ -130,6 +130,23 @@ jobs:
             }
           }
 
+          # (c) src/llama-context.cpp: fork 新增的 setenv()（MSVC 无此函数）
+          #     语义 setenv(name,value,overwrite=0) = 仅当变量不存在时设置；
+          #     Windows 用 _getenv 判存在 + _putenv_s 设置来保持相同语义。
+          $p = "llama-src\src\llama-context.cpp"
+          if (Test-Path $p) {
+            $t = Get-Content $p -Raw
+            $sold = 'setenv("GGML_META_THREADS", "1", /*overwrite =*/ 0);'
+            $snew = @'
+          #ifdef _MSC_VER
+              if (_getenv("GGML_META_THREADS") == NULL) { _putenv_s("GGML_META_THREADS", "1"); }
+          #else
+              setenv("GGML_META_THREADS", "1", /*overwrite =*/ 0);
+          #endif
+          '@
+            if ($t.Contains($sold)) { $t = $t.Replace($sold, $snew); Set-Content $p -Value $t -NoNewline; Write-Host "已修补 llama-context.cpp setenv" }
+          }
+
       # ------------------------------------------------------------------
       # 4. 编译
       #    -DCMAKE_CUDA_ARCHITECTURES=60：只编 sm_60（Pascal 优化门控在 600）
