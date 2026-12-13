@@ -1,0 +1,196 @@
+# 双 Tesla P100 专用 llama-server 编译流水线 —— Kmic 主线验证版
+# 用途：在 GitHub Actions 的 Windows 云主机上编译 Kmic-68 主线代码，
+#       验证 12-04 主线（已合入 Phoenix 三处 Windows 修复）能否在 MSVC 下编译通过。
+# 与现有 build-p100-llama.yml（Phoenix 版）并存，互不影响。
+name: 编译Kmic主线 llama-server（Windows验证）
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022        # 预装 VS2022 + MSVC + Ninja，CUDA 版本需另装 12.4
+    timeout-minutes: 120
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. 拉取 Kmic 主线（p100-optimizations 是默认分支，HEAD 4990369 / 2026-12-04）
+      # ------------------------------------------------------------------
+      - name: 拉取 Kmic 主线源码
+        uses: actions/checkout@v4
+        with:
+          repository: Kmic-68/llama.cpp
+          ref: p100-optimizations
+          path: llama-src
+
+      # ------------------------------------------------------------------
+      # 2. 安装 CUDA Toolkit 12.4（与已验证的 Phoenix 版保持同一工具链）
+      # ------------------------------------------------------------------
+      - name: 安装 CUDA Toolkit 12.4
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: '12.4.0'
+          method: local
+
+      - name: 显示 CUDA 版本
+        shell: pwsh
+        run: nvcc --version
+
+      # ------------------------------------------------------------------
+      # 3. 绕过 runner 预装 VS2022 的 MSVC 版本检查
+      #    （runner 的 MSVC 14.4x / _MSC_VER 1944 高于 CUDA 12.4 的 1940 上限）
+      # ------------------------------------------------------------------
+      - name: 修补 CUDA 编译器版本检查
+        shell: pwsh
+        run: |
+          $hc = Join-Path $env:CUDA_PATH "include\crt\host_config.h"
+          if (Test-Path $hc) {
+            (Get-Content $hc -Raw) -replace '_MSC_VER >= 1940', '_MSC_VER >= 9999' | Set-Content $hc
+            Write-Host "已修补 host_config.h"
+          } else {
+            Write-Warning "未找到 host_config.h，将依赖 -allow-unsupported-compiler"
+          }
+
+      - name: 配置 MSVC 编译环境
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # ------------------------------------------------------------------
+      # 4. 编译
+      #    -DCMAKE_CUDA_ARCHITECTURES=60：只编 sm_60（Pascal 优化门控在 600）
+      #    -DGGML_CUDA_NCCL=OFF：PCIe Pascal 上内部 AllReduce 更快
+      #    -DLLAMA_CURL=OFF：避开 OpenSSL 依赖
+      #    -DLLAMA_BUILD_TESTS=OFF：跳过测试编译（规避测试代码的 MSVC 兼容问题）
+      #    不开 FA_QUANTS=all：默认 KV 组合已覆盖 q4_0，库体积更小、262K 显存更稳
+      # ------------------------------------------------------------------
+      - name: 配置 CMake
+        shell: pwsh
+        run: |
+          cmake -B llama-src/build-opt -G Ninja `
+            -S llama-src `
+            -DGGML_CUDA=ON `
+            -DCMAKE_CUDA_ARCHITECTURES=60 `
+            -DGGML_CUDA_NCCL=OFF `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_USE_PREBUILT_UI=OFF `
+            -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler"
+
+      - name: 编译 llama.cpp（约 20-30 分钟）
+        shell: pwsh
+        run: cmake --build llama-src/build-opt
+
+      # ------------------------------------------------------------------
+      # 5. 冒烟验证：确认 exe 能启动、CUDA 后端已编入
+      # ------------------------------------------------------------------
+      - name: 冒烟验证
+        shell: pwsh
+        run: |
+          $exe = "llama-src\build-opt\bin\llama-server.exe"
+          if (-not (Test-Path $exe)) { throw "未找到 llama-server.exe，编译产物异常" }
+          & $exe --version
+          Write-Host "=== 冒烟验证通过 ==="
+
+      # ------------------------------------------------------------------
+      # 6. 打包：编译产物 + CUDA 运行库 + VC++ 运行库
+      # ------------------------------------------------------------------
+      - name: 收集可执行文件与运行库
+        shell: pwsh
+        run: |
+          $pkg = "package"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+
+          Get-ChildItem llama-src/build-opt/bin -Filter *.exe | Copy-Item -Destination $pkg
+          Get-ChildItem llama-src/build-opt/bin -Filter *.dll | Copy-Item -Destination $pkg
+
+          $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          foreach ($dll in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
+            $src = Join-Path $cudaBin $dll
+            if (Test-Path $src) { Copy-Item $src -Destination $pkg }
+            else { Write-Warning "缺少 $dll" }
+          }
+
+          foreach ($dll in @('VCRUNTIME140.dll','VCRUNTIME140_1.dll','MSVCP140.dll')) {
+            $src = Join-Path "C:\Windows\System32" $dll
+            if (Test-Path $src) { Copy-Item $src -Destination $pkg }
+            else { Write-Warning "系统缺少 $dll" }
+          }
+
+          Write-Host "=== 打包内容 ==="
+          Get-ChildItem $pkg | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
+
+          @'
+          @echo off
+          set GGML_CUDA_P2P=1
+          set GGML_CUDA_GRAPHS_PRE_VOLTA=3
+          set LLAMA_SPEC_SAMPLE_TEMP=1.0
+          set LLAMA_SPEC_DRAFT_TOPK=20
+          llama-server.exe ^
+            -m Qwen3.8-27B-Q6_K.gguf ^
+            -ngl 99 -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 ^
+            -c 262144 -b 2048 -ub 2048 -np 1 ^
+            --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-p-min 0.2 ^
+            -ngld 99 -ubd 64 -ctkd q4_0 -ctvd q4_0 ^
+            --jinja --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.0 ^
+            --host 0.0.0.0 --port 8080
+          pause
+          '@ | Set-Content -Path (Join-Path $pkg "run-qwen27.bat")
+
+          @'
+          Kmic 主线 llama-server（CUDA 12.4 / sm_60）Windows 编译验证版
+          编译源码：Kmic-68/llama.cpp @ p100-optimizations
+          内含：llama-server.exe / llama-cli.exe / llama-bench.exe / ggml-cuda.dll 等
+                cudart64_12.dll / cublas64_12.dll / cublasLt64_12.dll
+                VCRUNTIME140.dll / VCRUNTIME140_1.dll / MSVCP140.dll
+          使用：解压到同一文件夹，放入 GGUF 模型，双击 run-qwen27.bat
+          注意：本版本仅验证编译通过，未在真实 P100 上跑推理，数值需自行用 gate.sh 校验。
+          '@ | Set-Content -Path (Join-Path $pkg "README-必读.txt")
+
+      - name: 压缩成 ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "package\*" -DestinationPath "llama-p100-kmic-cuda12.4.zip" -CompressionLevel Optimal
+          $size = [math]::Round((Get-Item "llama-p100-kmic-cuda12.4.zip").Length/1MB,1)
+          Write-Host "ZIP 大小: $size MB"
+          "ZIP_SIZE_MB=$size" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # ------------------------------------------------------------------
+      # 7. 交付
+      # ------------------------------------------------------------------
+      - name: 上传到 Artifact（若小于 500MB）
+        if: fromJSON(env.ZIP_SIZE_MB) < 480
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-p100-kmic-cuda12.4
+          path: llama-p100-kmic-cuda12.4.zip
+          if-no-files-found: error
+
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: p100-kmic-${{ github.run_number }}
+          name: Kmic主线 llama-server 成品（CUDA 12.4 / sm_60）
+          body: |
+            ## 说明
+            Kmic-68 主线（p100-optimizations）在 Windows 下的编译验证版。
+            本版本验证了 MSVC 编译通过，但**未在真实 P100 上跑推理**，数值需自行校验。
+
+            ## 使用方法
+            1. 下载 `llama-p100-kmic-cuda12.4.zip`（已含全部 CUDA/VC++ 运行库）
+            2. 传到目标机器，解压到一个文件夹
+            3. 放入 GGUF 模型（如 Qwen3.8-27B-Q6_K.gguf）
+            4. 双击 `run-qwen27.bat` 启动
+
+            ## 环境要求
+            - Windows 10 64 位 + NVIDIA Tesla 驱动 551.78 或更新（TCC 模式）
+            - 双 Tesla P100 16GB
+            - 无需安装 Visual Studio / CUDA Toolkit / Python
+
+            ZIP 大小：${{ env.ZIP_SIZE_MB }} MB
+          files: llama-p100-kmic-cuda12.4.zip
